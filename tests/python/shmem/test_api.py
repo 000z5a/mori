@@ -19,8 +19,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+import os
+
 import pytest
 import mori.shmem as shmem
+from mori.ccl import AllgatherSdma
 from tests.python.utils import TorchDistContext, get_free_port
 import torch
 
@@ -74,6 +77,44 @@ def _test_shmem_apis(rank, world_size, port):
         ret = shmem.shmem_buffer_deregister(tensor_ptr, tensor_size)
         assert ret == 0, f"shmem_buffer_deregister failed with code {ret}"
 
+        shmem.shmem_finalize()
+
+
+def _test_registered_view_allgather(rank, world_size, port):
+    """An allgather into a view registered at a rank-dependent offset lands in
+    the view and leaves the rest of the buffer untouched."""
+    # The shmem context reads MORI_ENABLE_SDMA once, when it is created.
+    os.environ["MORI_ENABLE_SDMA"] = "1"
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        shmem.shmem_torch_process_group_init("default")
+
+        n = 1024
+        allgather = AllgatherSdma(
+            rank,
+            world_size,
+            input_buffer_size=n * 4,
+            output_buffer_size=n * 4 * world_size,
+        )
+        buf = torch.zeros(1 << 20, dtype=torch.int32, device="cuda")
+        off = (rank + 1) * (16 << 10)
+        view = buf[off : off + n * world_size]
+        allgather.register_output_buffer(view)
+        inp = torch.full((n,), rank + 1, dtype=torch.int32, device="cuda")
+        torch.cuda.synchronize()
+        shmem.shmem_barrier_all()
+
+        assert allgather(inp, view, n)
+        torch.cuda.synchronize()
+
+        expected = torch.arange(
+            1, world_size + 1, dtype=torch.int32, device="cuda"
+        ).repeat_interleave(n)
+        assert torch.equal(view, expected)
+        assert not torch.cat([buf[:off], buf[off + n * world_size :]]).any()
+
+        shmem.shmem_barrier_all()
+        allgather.deregister_output_buffer(view)
+        del allgather
         shmem.shmem_finalize()
 
 
@@ -554,6 +595,17 @@ def test_init_fails_on_every_pe(world_size):
     """A PE that cannot allocate the internal sync buffer fails init on every PE"""
     torch.multiprocessing.spawn(
         _test_init_fails_on_every_pe,
+        args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("world_size", (2, 4, 8))
+def test_registered_view_allgather(world_size):
+    """Allgather into a view registered at an offset inside its allocation"""
+    torch.multiprocessing.spawn(
+        _test_registered_view_allgather,
         args=(world_size, get_free_port()),
         nprocs=world_size,
         join=True,
